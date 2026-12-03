@@ -130,6 +130,13 @@ still works. Running sl-link on the file again fills in a missing page, and
 page can also be set through the API: `POST /api/links/<slug>/phone
 {"url": "https://..."}`.
 
+`shortlinker phone-pages --refresh` asks the hub to run the command with
+`--refresh`, to bring what its pages share up to date; sb-link then gives
+every SilverBullet space the current theme and settings. The command should
+exit 0 and print a one-line summary last, or exit non-zero with the reason on
+stderr. Like a page, this runs in the hub because the command may need the
+login Keychain, which a session started over SSH can't use.
+
 ## Commands
 
 All run on the hub Mac.
@@ -149,6 +156,7 @@ All run on the hub Mac.
     shortlinker prune -n          # list links that aren't kept whose file is gone
     shortlinker prune             # remove them
     shortlinker phone-pages       # make missing phone pages (Markdown, code)
+    shortlinker phone-pages --refresh  # bring what the pages share up to date
     shortlinker export            # every link in the text format
     shortlinker import [file]     # add links from that format, kept
 
@@ -239,6 +247,7 @@ take `origin`, `session` and `note`. Also:
 - `POST /api/links/<slug>/rename {"to": "new"}`
 - `POST /api/links/<slug>/phone {"url": "..."}`
 - `POST /api/links/<slug>/phone-page`: make a Markdown or code link's phone page
+- `POST /api/phone-pages/refresh`: run the phone-page command with `--refresh`
 - `POST /api/prune {"dry_run": true}`
 
 Delete the token file and restart the hub to change the token.

@@ -43,6 +43,7 @@ With no command, runs the server (see --help for its flags).
   manage                open the manage page in your browser (--print: print its address)
   prune [-n]            remove links that aren't kept whose file is gone (-n: just list them)
   phone-pages [-n]      make the missing phone pages of Markdown links (-n: just count them)
+  phone-pages --refresh bring what the pages share up to date (sb-link: every space's theme)
   export                print every link as text: slug = target | phone page
   import [file]         add the links in a file (or stdin) in export's format, kept
   swiftbar [--nested]   print the SwiftBar menu (see README)
@@ -637,21 +638,29 @@ func runPrune(args []string) int {
 }
 
 const phonePagesUsage = `usage: shortlinker phone-pages [-n]
+       shortlinker phone-pages --refresh
 
 Makes the missing phone pages (SilverBullet pages) of links to Markdown
 and code files, as sl-link does for a new link. Run it after a time when they
 couldn't be made, such as while SilverBullet was down. It takes a few
 seconds a link. -n only counts them.
+
+--refresh asks the hub to run the phone-page command with --refresh, which
+brings what its pages share up to date. For sb-link that is every
+SilverBullet space's theme and settings. The hub can use the Keychain, so
+this works from a session that can't.
 `
 
 // runPhonePages asks the hub for the phone page of every Markdown or code
 // link that has none, one at a time, and says what happened to each.
 func runPhonePages(args []string, out io.Writer) int {
-	dryRun := false
+	dryRun, refresh := false, false
 	for _, a := range args {
 		switch a {
 		case "-n", "--dry-run":
 			dryRun = true
+		case "--refresh":
+			refresh = true
 		case "-h", "--help":
 			fmt.Fprint(os.Stderr, phonePagesUsage)
 			return exitOK
@@ -660,9 +669,16 @@ func runPhonePages(args []string, out io.Writer) int {
 			return exitError
 		}
 	}
+	if refresh && dryRun {
+		fmt.Fprint(os.Stderr, phonePagesUsage)
+		return exitError
+	}
 	a, _, code := commandAPI("phone-pages", 10*time.Second)
 	if code != exitOK {
 		return code
+	}
+	if refresh {
+		return runPhoneRefresh(a, out)
 	}
 	l, err := fetchListingWith(a, "&archived=1")
 	if err != nil {
@@ -703,6 +719,26 @@ func runPhonePages(args []string, out io.Writer) int {
 		}
 	}
 	fmt.Fprintf(out, "Made %d of %d %ss.\n", made, len(todo), label)
+	return exitOK
+}
+
+// runPhoneRefresh asks the hub to run the phone-page command's refresh and
+// prints what the command said, or why it didn't run.
+func runPhoneRefresh(a api, out io.Writer) int {
+	slow := a
+	slow.client = &http.Client{Timeout: phoneRefreshTimeout + 15*time.Second}
+	reply, err := postPhoneRefresh(slow)
+	switch {
+	case err != nil:
+		return exitFor("phone-pages", err)
+	case !reply.Done:
+		fmt.Fprintf(os.Stderr, "shortlinker phone-pages: %s\n", printable(reply.Reason))
+		return exitError
+	case reply.Summary == "":
+		fmt.Fprintln(out, "Done.")
+	default:
+		fmt.Fprintln(out, printable(reply.Summary))
+	}
 	return exitOK
 }
 

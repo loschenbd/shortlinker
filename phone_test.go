@@ -151,3 +151,62 @@ func TestPhonePageAPI(t *testing.T) {
 		t.Errorf("no token: %v %v; want 401", resp.StatusCode, err)
 	}
 }
+
+// A new SilverBullet theme needs the Keychain in every space. The hub can
+// use it, so an agent asks the hub to run `sb-link --refresh`.
+func TestPhoneRefreshAPI(t *testing.T) {
+	home := t.TempDir()
+	srv := NewServer(newTestStore(t, ""), "", "7778", home)
+	srv.auth = newAPIAuth(testToken)
+	args := filepath.Join(home, "args")
+	srv.phoneCmd = writeScript(t, home, "sb-link", fmt.Sprintf(
+		"echo \"$@\" >> %q\necho 'sb-link: updated the space x' >&2\nprintf 'Updated 2 of 3 SilverBullet spaces.\\n\\n'\n", args))
+	local := httptest.NewServer(srv.LocalHandler())
+	defer local.Close()
+	hub := api{base: local.URL, token: testToken, client: local.Client()}
+
+	reply, err := postPhoneRefresh(hub)
+	if err != nil || !reply.Done || reply.Summary != "Updated 2 of 3 SilverBullet spaces." || reply.Reason != "" {
+		t.Errorf("refresh: %+v, %v; want the command's summary", reply, err)
+	}
+	if data, _ := os.ReadFile(args); string(data) != "--refresh\n" {
+		t.Errorf("sb-link ran with %q; want --refresh once", data)
+	}
+
+	srv.phoneCmd = writeScript(t, home, "sb-link", "echo 'sb-link: login failed' >&2\nexit 1\n")
+	if reply, err := postPhoneRefresh(hub); err != nil || reply.Done || !strings.Contains(reply.Reason, "login failed") {
+		t.Errorf("failed refresh: %+v, %v; want sb-link's reason", reply, err)
+	}
+	srv.phoneCmd = filepath.Join(home, "missing")
+	if reply, err := postPhoneRefresh(hub); err != nil || reply.Done || !strings.Contains(reply.Reason, "no phone-page command") {
+		t.Errorf("no command: %+v, %v; want it said", reply, err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, local.URL+"/api/phone-pages/refresh", strings.NewReader("{}"))
+	if resp, err := local.Client().Do(req); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Errorf("no token: %v %v; want 401", resp.StatusCode, err)
+	}
+}
+
+func TestPhonePagesRefreshCommand(t *testing.T) {
+	home := t.TempDir()
+	srv := NewServer(newTestStore(t, ""), "", "7778", home)
+	srv.auth = newAPIAuth(testToken)
+	srv.phoneCmd = writeScript(t, home, "sb-link", "echo 'Updated 1 of 1 SilverBullet spaces.'\n")
+	local := httptest.NewServer(srv.LocalHandler())
+	defer local.Close()
+	t.Setenv("SHORTLINKER_API", local.URL)
+	t.Setenv("SHORTLINKER_TOKEN", testToken)
+
+	var out strings.Builder
+	if code := runPhonePages([]string{"--refresh"}, &out); code != exitOK || out.String() != "Updated 1 of 1 SilverBullet spaces.\n" {
+		t.Errorf("--refresh: code %d, out %q", code, out.String())
+	}
+	srv.phoneCmd = writeScript(t, home, "sb-link", "echo 'sb-link: login failed' >&2\nexit 1\n")
+	out.Reset()
+	if code := runPhonePages([]string{"--refresh"}, &out); code != exitError || out.String() != "" {
+		t.Errorf("failed --refresh: code %d, out %q; want an error", code, out.String())
+	}
+	if code := runPhonePages([]string{"--refresh", "-n"}, &out); code != exitError {
+		t.Errorf("--refresh -n: code %d; want usage", code)
+	}
+}
