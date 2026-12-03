@@ -48,6 +48,10 @@ func getsPhonePage(path string) bool {
 // nobody there; the link then works without a page.
 var phonePageTimeout = 30 * time.Second
 
+// phoneRefreshTimeout bounds `<command> --refresh`, which updates every page's
+// surroundings (for sb-link, every SilverBullet space), not one page.
+var phoneRefreshTimeout = 2 * time.Minute
+
 // defaultPhoneCmd is the hub's phone-page command: SHORTLINKER_PHONE_CMD,
 // else sb-link.
 func defaultPhoneCmd() string {
@@ -92,54 +96,78 @@ func phonePageLabel(command string) string {
 	return "phone page"
 }
 
-// makePhonePage runs the phone-page command on a Markdown or code file and returns
-// the URL it prints last. The contract (sb-link's): exit 0 and print a URL
-// when there's a page; exit non-zero with the reason on stderr when there
-// isn't. Only exit 0 counts: sb-link's exit 4 prints a URL too, but
-// SilverBullet was down, so the page may not exist yet. "" with no error
-// means this Mac has no such command, so there's nothing to say.
-func (s *Server) makePhonePage(ctx context.Context, abs string) (string, error) {
+// runPhoneCmd runs the phone-page command with these arguments and returns
+// what it printed. ran is false when this Mac has no such command. The
+// contract (sb-link's): exit 0 when it worked; exit non-zero with the reason
+// on stderr when it didn't. Only exit 0 counts.
+func (s *Server) runPhoneCmd(ctx context.Context, limit time.Duration, args ...string) (stdout string, ran bool, err error) {
 	bin := phoneBin(s.phoneCmd, s.home)
 	if bin == "" {
-		return "", nil
+		return "", false, nil
 	}
 	// One at a time: two sb-links for files in one new project would both
 	// create its SilverBullet space.
 	s.phoneMu.Lock()
 	defer s.phoneMu.Unlock()
-	ctx, cancel := context.WithTimeout(ctx, phonePageTimeout)
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
 	name := filepath.Base(bin)
-	var stdout, stderr bytes.Buffer
-	cmd := exec.CommandContext(ctx, bin, abs)
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	var out, errOut bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Stdout, cmd.Stderr = &out, &errOut
 	// A process group of its own, so a timeout also ends what the command
 	// started, such as a `security` call waiting on a Keychain prompt.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
-	err := cmd.Run()
+	err = cmd.Run()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return "", fmt.Errorf("%s took longer than %s, so it was stopped (is a Keychain prompt waiting on the Mac's screen?)", name, phonePageTimeout)
+		return "", true, fmt.Errorf("%s took longer than %s, so it was stopped (is a Keychain prompt waiting on the Mac's screen?)", name, limit)
 	}
 	if err != nil {
-		reason := commandReason(name, stderr.String())
+		reason := commandReason(name, errOut.String())
 		var exit *exec.ExitError
 		switch {
 		case errors.As(err, &exit) && exit.ExitCode() == 2 && reason != "":
-			return "", fmt.Errorf("%s: %s", name, reason) // a file it doesn't serve
+			return "", true, fmt.Errorf("%s: %s", name, reason) // a file it doesn't serve
 		case reason == "":
-			return "", fmt.Errorf("%s: %v", name, err)
+			return "", true, fmt.Errorf("%s: %v", name, err)
 		default:
-			return "", fmt.Errorf("%s (%v): %s", name, err, reason)
+			return "", true, fmt.Errorf("%s (%v): %s", name, err, reason)
 		}
 	}
-	lines := strings.Fields(strings.TrimSpace(stdout.String()))
+	return out.String(), true, nil
+}
+
+// makePhonePage runs the phone-page command on a Markdown or code file and returns
+// the URL it prints last. sb-link's exit 4 prints a URL too, but SilverBullet
+// was down, so the page may not exist yet: only exit 0 counts. "" with no
+// error means this Mac has no such command, so there's nothing to say.
+func (s *Server) makePhonePage(ctx context.Context, abs string) (string, error) {
+	out, ran, err := s.runPhoneCmd(ctx, phonePageTimeout, abs)
+	if !ran || err != nil {
+		return "", err
+	}
+	lines := strings.Fields(strings.TrimSpace(out))
 	if len(lines) == 0 || !isWebURL(lines[len(lines)-1]) {
-		return "", fmt.Errorf("%s printed no URL", name)
+		return "", fmt.Errorf("%s printed no URL", filepath.Base(s.phoneCmd))
 	}
 	return lines[len(lines)-1], nil
+}
+
+// refreshPhonePages runs `<command> --refresh`: bring what the pages share up
+// to date. For sb-link that is every SilverBullet space's theme and settings,
+// which needs the Keychain, so a new theme reaches every space from a session
+// that can't use it. It returns the last line the command printed, its
+// summary. A command that doesn't take --refresh fails like any other run.
+func (s *Server) refreshPhonePages(ctx context.Context) (summary string, ran bool, err error) {
+	out, ran, err := s.runPhoneCmd(ctx, phoneRefreshTimeout, "--refresh")
+	if !ran || err != nil {
+		return "", ran, err
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	return strings.TrimSpace(lines[len(lines)-1]), true, nil
 }
 
 // phonePageReply is what POST /api/links/<slug>/phone-page answers.
@@ -194,5 +222,33 @@ func (s *Server) handlePhonePage(w http.ResponseWriter, r *http.Request) {
 func postPhonePage(a api, slug string) (phonePageReply, error) {
 	var reply phonePageReply
 	err := a.do(http.MethodPost, linkPath(slug, "phone-page"), struct{}{}, &reply)
+	return reply, err
+}
+
+// phoneRefreshReply is what POST /api/phone-pages/refresh answers.
+type phoneRefreshReply struct {
+	Done    bool   `json:"done"`
+	Summary string `json:"summary,omitempty"` // what the command said it did
+	Reason  string `json:"reason,omitempty"`  // why it didn't
+}
+
+// handlePhoneRefresh runs the phone-page command's refresh. Like a page the
+// command couldn't make, a refresh that failed is still a 200, with its reason.
+func (s *Server) handlePhoneRefresh(w http.ResponseWriter, r *http.Request) {
+	summary, ran, err := s.refreshPhonePages(r.Context())
+	reply := phoneRefreshReply{Done: ran && err == nil, Summary: summary}
+	switch {
+	case !ran:
+		reply.Reason = "this Mac has no phone-page command (" + s.phoneCmd + ")"
+	case err != nil:
+		reply.Reason = err.Error()
+	}
+	writeJSON(w, http.StatusOK, reply)
+}
+
+// postPhoneRefresh asks the hub to run the phone-page command's refresh.
+func postPhoneRefresh(a api) (phoneRefreshReply, error) {
+	var reply phoneRefreshReply
+	err := a.do(http.MethodPost, "/api/phone-pages/refresh", struct{}{}, &reply)
 	return reply, err
 }

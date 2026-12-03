@@ -92,6 +92,7 @@ func (s *Server) LocalHandler() http.Handler {
 		mux.HandleFunc("DELETE /api/links/{slug}", s.requireAuth(s.handleDeleteLink))
 		mux.HandleFunc("POST /api/links/{slug}/phone", s.requireAuth(s.handleSetPhone))
 		mux.HandleFunc("POST /api/links/{slug}/phone-page", s.requireAuth(s.handlePhonePage))
+		mux.HandleFunc("POST /api/phone-pages/refresh", s.requireAuth(s.handlePhoneRefresh))
 		mux.HandleFunc("POST /api/links/{slug}/rename", s.requireAuth(s.handleRename))
 		mux.HandleFunc("POST /api/links/{slug}/archive", s.requireAuth(s.handleArchive))
 		mux.HandleFunc("POST /api/links/{slug}/note", s.requireAuth(s.handleSetNote))
